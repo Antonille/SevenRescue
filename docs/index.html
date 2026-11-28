@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SevenRescue · 7z archive recovery</title>
+<style>
+:root{font:17px/1.6 system-ui,sans-serif;color:#193246;background:#fafbf8}*{box-sizing:border-box}body{margin:0}header,main,footer{max-width:970px;margin:auto;padding:1.5rem max(1.25rem,4vw)}header{border-bottom:1px solid #c4d4d8;font-weight:700}h1{font:600 clamp(2.4rem,6vw,4.5rem)/1.06 Georgia,serif;max-width:15em;margin:.3em 0}h2{font:600 1.65rem/1.25 Georgia,serif;margin:1.6em 0 .5em}p{max-width:72ch}a{color:#00655e;text-underline-offset:.2em}.button{display:inline-block;background:#075b58;color:white;padding:.6em 1.1em;border-radius:5px;text-decoration:none}img{width:100%;height:auto;border:1px solid #aebec3}figure{margin:1.3em 0}figcaption,footer{font-size:.88rem;color:#435e66}pre{padding:1rem;background:#eaf1f0;overflow-x:auto}footer{border-top:1px solid #cad8d6}
+</style>
+</head>
+<body><header>SevenRescue &nbsp; / &nbsp; 1.3.0</header>
+<main><h1>Recover what survives in a damaged 7z archive.</h1>
+<p>Inspect the directory, test individual files and rehearse recovery before saving anything. The report distinguishes verified files, partial content and missing bytes.</p>
+<p><a class="button" href="SevenRescue-User-Guide.pdf">Read the PDF user guide</a> &nbsp; <a id="project" hidden>Project source and installer</a></p>
+<h2>Start on Windows</h2><p>Install Python 3.14 or later with Tcl/Tk and <a href="https://www.7-zip.org/download.html">7-Zip</a>. Add the folder containing <strong>7z.exe</strong> to PATH. Extract the project ZIP. In the directory containing Install.ps1, run these commands in Windows PowerShell.</p>
+<pre>Get-Command 7z.exe
+.\Install.ps1</pre>
+<p>Drop your archive onto the desktop shortcut, select <strong>Simulate</strong>, then choose <strong>Diagnose archive</strong>. Press F1 for offline help, or use the <a href="reference.md">command reference</a>.</p>
+<h2>Read the evidence</h2><figure><img src="images/diagnosis.png" alt="Two files listed. One 23-byte file passed; a 665-byte member failed its checksum."><figcaption>In this example both files yielded bytes. Only one passed its checksum.</figcaption></figure>
+<p>Header repairs, verified donors and optional PAR2 data may improve recovery. A missing password, absent bytes or a damaged solid stream can limit it. See the <a href="https://www.7-zip.org/recover.html">official 7-Zip recovery notes</a>.</p></main>
+<footer>Copyright © 2026 SevenRescue contributors. GNU GPL v3 or later. You assume all risk of use. No warranty to the extent permitted by law.</footer>
+<script>
+const owner = location.hostname.match(/^([\w-]+)\.github\.io$/i);
+if (owner) {
+  const project = document.getElementById("project");
+  project.href = "https://github.com/" + owner[1] + "/SevenRescue";
+  project.hidden = false;
+}
+</script>
+</body></html>
