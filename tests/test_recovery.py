@@ -628,3 +628,202 @@ class Recovery(unittest.TestCase):
         cfg = SimpleNamespace(exe=sys.executable, timeout=0.2)
         r = invoke(cfg, ["-c", "import time; time.sleep(3)"])
         self.assertEqual(r.stopped, "time limit")
+
+    def test_classic_lzma_lost_directory_and_parser(self):
+        """A directory-free classic solid stream contains unnamed intact archive bytes."""
+        import bz2
+        import gzip
+
+        outer = gzip.compress(b"first member", mtime=0)
+        second = bz2.compress(b"second member")
+        data = b"preamble" + outer + second + b"postscript"
+        (self.d / "pair.dat").write_bytes(data)
+        archive = self.make("classic.7z", "-m0=LZMA", "pair.dat")
+        original = archive.read_bytes()
+        end = 32 + int.from_bytes(original[12:20], "little")
+        archive.write_bytes(original[:end])
+        _, n, out = self.call(
+            "--carve-embedded", "--norecurse", archive=archive, answer=lambda *_: True
+        )
+        raw = next(
+            p for p in n["products"] if p.get("provider") == "LZMA1 default properties"
+        )
+        self.assertEqual((out / raw["file"]).read_bytes(), data)
+        found = [
+            p
+            for p in n["products"]
+            if p["kind"] == "embedded object" and p["coordinate"] == "decoded trial"
+        ]
+        self.assertEqual(
+            [(p["offset"], (out / p["file"]).read_bytes()) for p in found],
+            [(8, outer), (8 + len(outer), second)],
+        )
+        self.assertTrue(all("unverified" in p["condition"] for p in found))
+        _, batch, _ = self.call("--simulate", "--aggressive", archive=archive)
+        self.assertFalse(any(p["kind"] == "raw fragment" for p in batch["products"]))
+
+    def test_range_donor_gate_and_digest(self):
+        import hashlib
+
+        digest = hashlib.sha256(self.original).hexdigest()
+        donor = self.d / "fragment.bin"
+        donor.write_bytes(b"PREFIX" + self.original[45:51] + b"tail")
+        damaged = self.original[:45] + self.original[51:]
+        self.arc.write_bytes(damaged)
+        args = (
+            "--yes",
+            "--donor",
+            str(donor),
+            "--sha256",
+            digest,
+            "--donor-range",
+            "45:0:6:6",
+        )
+        _, node, _ = self.call(*args)
+        self.assertFalse(any(p.get("sha256") == digest for p in node["products"]))
+        _, node, out = self.call(*args, "--aggressive")
+        candidate = next(p for p in node["products"] if p.get("sha256") == digest)
+        self.assertEqual((out / candidate["file"]).read_bytes(), self.original)
+        self.assertEqual(self.arc.read_bytes(), damaged)
+        donor.write_bytes(b"X" * 20)
+        _, node, _ = self.call(*args, "--aggressive")
+        self.assertTrue(any("Range donor rejected" in s for s in node["actions"]))
+
+    def test_displaced_directory_exposes_names(self):
+        archive = self.make("plain.7z", "-m0=Copy", "-mhc=off", self.source.name)
+        raw = archive.read_bytes()
+        archive.write_bytes(raw[:41] + raw[44:])
+        _, n, out = self.call("--yes", "--aggressive", archive=archive)
+        self.assertEqual(n["diagnosis"]["directory_displacement"], -3)
+        self.assertTrue((out / "inventory.json").is_file())
+        self.assertIn(self.source.name, (out / "inventory.json").read_text())
+        self.assertFalse(any(m["condition"] == "CRC verified" for m in n["members"]))
+
+    def test_duplicate_tail_is_a_trailer(self):
+        off = 32 + int.from_bytes(self.original[12:20], "little")
+        self.arc.write_bytes(self.original + self.original[off:])
+        _, n, _ = self.call("--simulate")
+        self.assertNotIn("directory_displacement", n["diagnosis"])
+        self.assertGreater(n["diagnosis"]["surplus"], 0)
+
+    def test_git_lfs_pointer_and_false_positive(self):
+        self.arc.write_bytes(
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:"
+            + b"3" * 64
+            + b"\nsize 98765\n"
+        )
+        _, n, _ = self.call("--simulate")
+        self.assertEqual(n["diagnosis"]["lfs_object_bytes"], 98765)
+        self.assertEqual(n["diagnosis"]["lfs_object_sha256"], "3" * 64)
+        self.assertIn("external", n["verdict"])
+        self.arc.write_bytes(b"example\n" + self.arc.read_bytes())
+        _, n, _ = self.call("--simulate")
+        self.assertNotIn("lfs_object_bytes", n["diagnosis"])
+
+    def test_png_chunks_and_offsets(self):
+        import zlib
+
+        from rescue.embedded import PNG, png_spans
+
+        def chunk(t, d):
+            return (
+                struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+            )
+
+        image = (
+            PNG
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0\x55"))
+            + chunk(b"IEND", b"")
+        )
+        broken = image[:-1] + bytes([image[-1] ^ 1])
+        self.assertFalse(list(png_spans(broken)))
+        self.assertFalse(list(png_spans(image[:-9])))
+        self.arc.write_bytes(b"junk" + image + broken)
+        _, n, out = self.call("--yes", "--carve-embedded", "--norecurse")
+        png = [
+            p
+            for p in n["products"]
+            if p["kind"] == "embedded object" and p["file"].endswith(".png")
+        ]
+        self.assertEqual(len(png), 1)
+        self.assertEqual(png[0]["offset"], 4)
+        self.assertEqual((out / png[0]["file"]).read_bytes(), image)
+        self.assertEqual(n["outcomes"]["Fully recovered"]["files"], 0)
+
+    def test_parity_ignores_packet_with_bad_checksum(self):
+        exe = os.environ.get("SEVENRESCUE_PAR2") or shutil.which("par2")
+        if not exe:
+            self.skipTest("par2 required")
+        index = self.d / "obs.7z.par2"
+        subprocess.run(
+            [exe, "c", "-q", "-t1", "-b16", "-r50", str(index), str(self.arc)],
+            cwd=self.d,
+            check=True,
+            capture_output=True,
+        )
+        original = index.read_bytes()
+        length = int.from_bytes(original[8:16], "little")
+        corrupt = bytearray(original[:length])
+        corrupt[16] ^= 1
+        index.write_bytes(corrupt + original)
+        self.arc.write_bytes(self.original[:41] + b"!" + self.original[42:])
+        _, n, out = self.call("--yes", "--par2", str(index), "--par2-exe", exe)
+        self.assertEqual((out / "parity-restored.7z").read_bytes(), self.original)
+        self.assertIn("1 bad packet checksum", str(n["findings"]))
+
+    def test_encoded_directory_and_block_layout(self):
+        (self.d / "other.txt").write_bytes(b"other" * 900)
+        arc = self.make("multi.7z", "-mhc=on", "-ms=off", self.source.name, "other.txt")
+        _, n, _ = self.call("--simulate", archive=arc)
+        d = n["diagnosis"]
+        self.assertGreater(d["encoded_directory_at"], 32)
+        self.assertGreater(d["encoded_directory_packed_bytes"], 0)
+        self.assertEqual(d["listed_blocks"], 2)
+        self.assertTrue(
+            any("26." in line or "Decoder version:" in line for line in n["findings"])
+        )
+
+    def test_embedded_xz_uses_its_container_test(self):
+        import lzma
+
+        payload = b"one independently testable XZ stream" * 128
+        xz = lzma.compress(payload, format=lzma.FORMAT_XZ)
+        self.arc.write_bytes(b"not a directory" + xz + b"end")
+        doc, node, out = self.call("--yes", "--carve-embedded")
+        item = next(
+            p
+            for p in node["products"]
+            if p["kind"] == "embedded object" and p["file"].endswith(".xz")
+        )
+        self.assertEqual(item["offset"], len(b"not a directory"))
+        self.assertEqual((out / item["file"]).read_bytes(), xz)
+        child = next(
+            a for a in doc["archives"] if a["depth"] and item["file"] in a["archive"]
+        )
+        self.assertTrue(
+            any(
+                (out / m["file"]).read_bytes() == payload
+                for m in child["members"]
+                if m.get("file")
+            )
+        )
+
+    def test_out_of_bounds_range_donor_is_excluded(self):
+        donor = self.d / "short.bin"
+        donor.write_bytes(b"X")
+        self.arc.write_bytes(self.original[:-1])
+        _, node, _ = self.call(
+            "--yes",
+            "--aggressive",
+            "--donor",
+            str(donor),
+            "--donor-range",
+            "0:0:1:200",
+            "--sha256",
+            hashlib.sha256(self.original).hexdigest(),
+        )
+        self.assertTrue(
+            any("in-bounds byte ranges" in action for action in node["actions"])
+        )
+        self.assertEqual(self.arc.read_bytes(), self.original[:-1])

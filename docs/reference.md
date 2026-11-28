@@ -97,9 +97,32 @@ py -3.14 .\sevenrescue.py 'D:\Data\damaged.7z' --recover-fragments --non-interac
 
 Interactive salvage also offers fragment export at a prompt. Batch runs use the explicit flag. Open **fragment-index.json** in each recovery directory to find the exported JSON Lines files. Each record includes its source, coordinate system, byte offset, length, encoding, text/code hint and identifier. For named members, the offset is in the decoded member. For raw-volume strings, the volume name and local byte offset identify the original bytes. For experimental output, the offset is in the decoded trial, with a separate packed-stream anchor. A decoded text position generally has no one-to-one compressed byte offset. The scanner prioritizes damaged decoded members, uses bounded input and output, and can return an empty index. Code-like classification uses syntax hints and does not validate or execute content.
 
-**Experimental decoder.** When packed bytes survive but decoding or directory recovery fails, the tool can offer **a separate, default-No live prompt**. The included provider locates plausible LZMA2 dictionary-reset frames and can borrow a properties byte from an adjoining reset frame whose packed length places it at the boundary. Restarting at a later reset can yield a suffix. The original dictionary history cannot be regenerated from a size setting. The bounded decoder uses a 32 MiB window, scans at most the first 8 MiB of eligible packed input and tries at most eight candidates. Outputs remain unverified even if the decoder reaches an end marker. Each trial records its source offset, adjacent donor offset where applicable, result and byte count. Different trials can overlap. Batch mode skips the entire experimental decoder, including when `--aggressive` is set. Known-password archive decoding remains available separately.
+**Experimental decoder.** When packed bytes survive but decoding or directory recovery fails, the tool can offer **a separate, default-No live prompt**. One provider tries common raw LZMA1 settings at the packed start when the range-coder prefix is plausible. A second provider locates plausible LZMA2 dictionary-reset frames and can borrow a properties byte from an adjoining reset frame whose packed length places it at the boundary. Restarting at a later reset can yield a suffix. The original dictionary history cannot be regenerated from a size setting. The bounded decoder uses a 32 MiB window, scans at most the first 8 MiB of eligible packed input and tries at most eight candidates. Outputs remain unverified even if the decoder reaches an end marker. Each trial records its source offset, adjacent donor offset where applicable, result and byte count. Different trials can overlap. Batch mode skips the entire experimental decoder, including when `--aggressive` is set. Known-password archive decoding remains available separately.
 
 **Extending the hook.** In `rescue/decoder_hook.py`, a provider registers a name, a bounded sample-to-trials function and a decoder callable. A trial identifies a start offset, possible replacement property byte, donor offset and description. The decoder receives the sample, trial, new destination and output cap, and returns bytes emitted and its stop reason. Ordinary runs never load external executable plugins. Future compression-parameter solvers can be added in source while reusing the consent, provenance, budget and labeling logic.
+
+## Recover embedded files when names are lost
+
+Select **Carve embedded files** in the GUI, add `--carve-embedded`, or accept the offer after a failed integrity test. Start with a rehearsal.
+
+```powershell
+py -3.14 .\sevenrescue.py '.\sample.7z' --simulate --carve-embedded
+```
+
+The scan shares up to 8 MiB per archive layer across eligible raw decoder output, suspect members and physical volumes, in that order. It also respects `--scan-mib` and the remaining output allowance. It exports up to 128 objects per layer. The native signature parser gets at most 30 seconds per sample or a shorter configured timeout. A PNG with a checked envelope may still render incorrectly. Other supported formats are listed in the field guide. Nested inspection can test a carved archive and recover its children. Use `--norecurse` to retain only the carved object at this stage.
+
+A filename such as `embedded-001-at-00000020.gz` places the candidate at hexadecimal offset 20 (32 bytes) in its recorded source. The report also gives the decimal offset and coordinate space. A decoded offset cannot generally be mapped to an exact compressed byte. Treat candidate sizes as potentially overlapping. The original member counts exclude these unnamed objects.
+
+## Restore a known range from a donor
+
+Supply one continuous replacement with `--donor-range AT:REMOVE:FROM:COUNT`. All four fields are **decimal bytes from zero**. At offset AT of the damaged input, discard REMOVE bytes and insert COUNT bytes starting at FROM of the donor. The rest of the input is copied unchanged. For example, if six bytes were lost at byte 45 and an independent fragment contains those bytes starting at byte 6:
+
+```powershell
+$hash = Read-Host 'Trusted SHA-256 of the complete original archive'
+py -3.14 .\sevenrescue.py '.\sample.7z' --simulate --donor '.\span.bin' --donor-range 45:0:6:6 --sha256 $hash
+```
+
+Approve the aggressive method when prompted. In batch mode the method requires `--aggressive` and the usual authorization for recovery. The input must be a single physical archive. An invalid alignment or a mismatched assembled digest yields no retained donor candidate. The program cannot locate an arbitrary missing range automatically. If a CRC-matched directory survives at a shifted offset, its displacement measures the net change in length and does not reveal where the bytes changed.
 
 ## File and disk checks
 
@@ -121,7 +144,7 @@ The default directory is `observations.7z.recovery`. If it already exists, the p
 | **suspect** under `fragments/` | Bytes were emitted, possibly at the full declared length, but integrity checks failed or the member could not be fully verified. |
 | **unrecovered** | No usable member bytes, ambiguous duplicate name, special entry, or an exhausted budget. Inspect the reason. |
 | `text-volume-NNN.jsonl` | One JSON object per printable run, with byte offset, encoding and text. Offsets are local to each supplied volume. ASCII, printable UTF-8 and ASCII-range UTF-16LE/BE are scanned. Random data, filenames and metadata can resemble text. |
-| `raw-stream.fragment`, `text-raw-stream.jsonl` | Unverified decoded prefix from a prompt-approved LZMA2 restart trial and printable runs inside that prefix. Text offsets refer to the decoded fragment. |
+| `raw-stream.fragment`, `text-raw-stream.jsonl` | Unverified decoded prefix from a prompt-approved LZMA1 or LZMA2 trial and printable runs inside that prefix. Text offsets refer to the decoded fragment. |
 
 **Appended archive.** When a known archive signature begins immediately after a validated 7z end, aggressive mode can save the trailing bytes and inspect that candidate independently.
 

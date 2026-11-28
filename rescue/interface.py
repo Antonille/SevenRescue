@@ -20,6 +20,16 @@ def parser():
     p = argparse.ArgumentParser(
         description="Inspect archives and recover verified files or labeled fragments into a new directory."
     )
+    p.add_argument(
+        "--carve-embedded",
+        action="store_true",
+        help="look for bounded archive and PNG objects in suspect bytes or raw decoder outputs",
+    )
+    p.add_argument(
+        "--donor-range",
+        metavar="AT:REMOVE:FROM:COUNT",
+        help="replace a byte range on a copy using --donor; requires --sha256, aggressive consent, decimal byte offsets",
+    )
     p.add_argument("archive", nargs="?")
     p.add_argument(
         "--recover-fragments",
@@ -274,6 +284,18 @@ def summary(doc):
                     numbers=(2,),
                 )
             )
+        carved = [p for p in node["products"] if p["kind"] == "embedded object"]
+        if carved:
+            lines.append(
+                table(
+                    ("Carved product", "Source", "Coordinate space", "Offset B"),
+                    [
+                        (p["file"], p["origin"], p["coordinate"], p["offset"])
+                        for p in carved
+                    ],
+                    numbers=(3,),
+                )
+            )
         if node.get("source_sha256"):
             supporting.append("Source SHA-256  " + node["source_sha256"])
         for p in node["products"]:
@@ -382,6 +404,18 @@ def execute(
             if not re.fullmatch(r"[0-9a-f]{64}", cfg.sha256):
                 raise ValueError("Expected 64 hexadecimal digits for --sha256.")
         # A filename alone cannot establish that an external donor belongs to the damaged archive.
+        if cfg.donor_range:
+            if (
+                not cfg.donor
+                or not cfg.sha256
+                or not re.fullmatch(r"[0-9]{1,20}(?::[0-9]{1,20}){3}", cfg.donor_range)
+            ):
+                raise ValueError(
+                    "--donor-range requires AT:REMOVE:FROM:COUNT, --donor and a trusted --sha256."
+                )
+            cfg.donor_range = tuple(map(int, cfg.donor_range.split(":")))
+            if not cfg.donor_range[3]:
+                raise ValueError("COUNT must be positive.")
         if cfg.donor and not cfg.sha256:
             raise ValueError("A trusted --sha256 is required to use --donor.")
         # The final exclusive create also protects against a file appearing after this preflight.

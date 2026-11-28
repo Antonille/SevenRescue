@@ -10,6 +10,8 @@ def role(line):
     if line.startswith(
         (
             "Initial analysis",
+            "End directory found",
+            "Git LFS pointer",
             "Header corrupt",
             "Header damage",
             "Archive integrity",

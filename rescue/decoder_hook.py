@@ -80,14 +80,40 @@ def neighbor_trials(data):
         )
 
 
+def classic_trials(data):
+    """Suggest classic raw LZMA only at the packed start with its range-coder prefix."""
+    if len(data) >= 5 and data[0] == 0 and data[1] < 128:
+        yield Trial(
+            0,
+            None,
+            None,
+            "LZMA1 at packed start; assumes lc=3, lp=0, pb=2 and a 32 MiB dictionary window.",
+        )
+
+
+def decode_classic(data, trial, dest, cap):
+    """Try one common LZMA1 configuration; successful output remains hypothetical."""
+    return _decode(
+        data,
+        trial,
+        dest,
+        cap,
+        {"id": lzma.FILTER_LZMA1, "dict_size": 32 * MIB, "lc": 3, "lp": 0, "pb": 2},
+    )
+
+
 def decode(data, trial, dest, cap):
     # LZMA2 frames do not store the outer dictionary size. A bounded window can
     # decode a reset whose subsequent back-references fit. Lost history is unknowable.
     """Attempt one raw LZMA2 hypothesis and write at most cap bytes to a new file."""
-    dec = lzma.LZMADecompressor(
-        format=lzma.FORMAT_RAW,
-        filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 32 * MIB}],
+    return _decode(
+        data, trial, dest, cap, {"id": lzma.FILTER_LZMA2, "dict_size": 32 * MIB}
     )
+
+
+def _decode(data, trial, dest, cap, settings):
+    """Drain bounded decoder output, retaining any successfully emitted prefix."""
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[settings])
     total = 0
     with dest.open("xb") as out:
         try:
@@ -122,7 +148,10 @@ class Provider:
 
 
 # Providers inspect the bounded sample and decode only after interactive approval.
-PROVIDERS = (Provider("LZMA2 neighboring frames", neighbor_trials, decode),)
+PROVIDERS = (
+    Provider("LZMA1 default properties", classic_trials, decode_classic),
+    Provider("LZMA2 neighboring frames", neighbor_trials, decode),
+)
 
 
 def candidates(data):

@@ -233,6 +233,7 @@ class Listing:
     passed: bool
     notes: list
     directory_complete: bool = False
+    anonymous_stream: bool = False
 
 
 def scan(cfg, path, force_7z=False):
@@ -244,17 +245,42 @@ def scan(cfg, path, force_7z=False):
     pre, sep, tail = msg.partition("\n----------\n")
     kinds = re.findall(r"^Type = (.+)$", pre, re.M)
     notes, members = [], []
+    banner = re.search(
+        r"^7-Zip[^\r\n]{0,36}? (\d+\.\d+)(?: \(([^)\r\n]{1,16})\))?", pre, re.M
+    )
+    if banner:
+        notes.append(
+            "Decoder version: 7-Zip "
+            + banner[1]
+            + (" (" + banner[2] + ")" if banner[2] else "")
+            + "."
+        )
     if ls.code or ls.stopped:
         notes.append(native_note(ls))
     if ls.stopped:
         return Listing([], "", False, False, notes)
-    for group in re.split(r"\n\n+", tail.strip("\n")):
+    typ = kinds[-1] if kinds else ""
+    groups = re.split(r"\n\n+", tail.strip("\n"))
+    anonymous = False
+    for group in groups:
         fields = dict(
             line.split(" = ", 1) for line in group.split("\n") if " = " in line
         )
+        # Single-stream wrappers can describe bytes without an original name.
+        # A whole-container selector is safe only for one record of a stream type.
+        if (
+            typ in {"xz", "gzip", "bzip2", "zstd"}
+            and len(groups) == 1
+            and not fields.get("Path")
+            and "Size" in fields
+        ):
+            fields["Path"] = "unnamed-decoded-stream"
+            anonymous = True
+            notes.append(
+                "Single decoded stream has no stored filename. The output label is synthetic."
+            )
         if "Path" in fields and "Size" in fields:
             members.append(fields)
-    typ = kinds[-1] if kinds else ""
     listed = bool(typ and (sep or ls.code == 0))
     if listed:
         notes.append(f"7-Zip identified {typ}; {len(members):,} listed entries.")
@@ -270,7 +296,9 @@ def scan(cfg, path, force_7z=False):
         notes.append(
             "Full archive test deferred: listed data exceeds the configured member or decoded-byte limit. Individual recovery is still budgeted."
         )
-        return Listing(members, typ, True, False, notes, ls.code == 0)
+        return Listing(
+            members, typ, True, False, notes, ls.code == 0 and not anonymous, anonymous
+        )
     t = invoke(
         cfg,
         command(cfg, "t", path, *fmt),
@@ -288,4 +316,6 @@ def scan(cfg, path, force_7z=False):
             else "Native test passed with a listing warning."
         )
     )
-    return Listing(members, typ, True, passed, notes, ls.code == 0)
+    return Listing(
+        members, typ, True, passed, notes, ls.code == 0 and not anonymous, anonymous
+    )

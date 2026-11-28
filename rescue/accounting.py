@@ -9,7 +9,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
-from .evidence import MAGIC, MIB
+from .evidence import MAGIC, MIB, displaced_directory, metadata_extent
 from .native import command, invoke
 
 
@@ -102,7 +102,19 @@ def segment_geometry(src):
         payload_region_declared=offset,
     )
     if not src.missing:
-        out["payload_region_present"] = min(offset, max(0, src.size - pos - 32))
+        crc = int.from_bytes(h[28:32], "little")
+        tail = displaced_directory(src, pos, offset, length, crc)
+        if tail is not None:
+            out.update(matched_tail_offset=tail, directory_displacement=src.size - end)
+        meta = metadata_extent(src, pos + 32, offset, length, crc)
+        if meta:
+            out.update(
+                encoded_directory_at=meta[0], encoded_directory_packed_bytes=meta[1]
+            )
+    if not src.missing:
+        out["payload_region_present"] = min(
+            offset, max(0, out.get("matched_tail_offset", src.size) - pos - 32)
+        )
     return out
 
 
@@ -129,10 +141,25 @@ def initial(cfg, src, ls, notes, expected):
             for m in expected
             if size_of(m)
         ]
+    pointer = None
+    if not ls.listed and not src.split and 0 < src.size < 1024:
+        pointer = re.fullmatch(
+            rb"version https://git-lfs.github.com/spec/v1\r?\noid sha256:([0-9a-f]{64})\r?\nsize (0|[1-9][0-9]{0,19})\r?\n",
+            src.read(0, src.size),
+        )
     if not src.size:
         cat = "Empty source"
+    elif pointer:
+        cat = "Git LFS pointer in place of archive"
+        g["lfs_object_sha256"] = pointer[1].decode("ascii")
+        g["lfs_object_bytes"] = int(pointer[2])
+        notes.append(
+            f"Git LFS pointer records {int(pointer[2]):,} external bytes with SHA-256 {g['lfs_object_sha256']}. Fetch the LFS object from its repository and verify its hash."
+        )
     elif src.missing:
         cat = "Missing archive volumes"
+    elif g.get("directory_displacement"):
+        cat = "End directory found at a displaced offset"
     elif g["shortfall"]:
         cat = "Missing archive data"
     elif "password required" in native:
@@ -184,7 +211,15 @@ def initial(cfg, src, ls, notes, expected):
             budget -= size
             r = invoke(
                 cfg,
-                command(cfg, "t", src.path, "-spd", "-ssc", "-r-", member=name),
+                command(
+                    cfg,
+                    "t",
+                    src.path,
+                    "-spd",
+                    "-ssc",
+                    "-r-",
+                    member=None if ls.anonymous_stream else name,
+                ),
                 work=size,
                 title="Initial member test · " + name,
                 cap=65536,
@@ -198,6 +233,20 @@ def initial(cfg, src, ls, notes, expected):
                 and "wrong password" not in log
             ):
                 bad.append(m)
+    if ls.typ == "7z" and complete:
+
+        def blocks(group):
+            """Return the reported decoder block numbers for a set of listed members."""
+            return {m["Block"] for m in group if m.get("Block", "").isdecimal()}
+
+        all_blocks = blocks(members)
+        failed_blocks = blocks(bad)
+        if all_blocks:
+            g["listed_blocks"] = len(all_blocks)
+            g["blocks_with_test_failures"] = len(failed_blocks)
+            g["members_sharing_failed_blocks"] = sum(
+                m.get("Block") in failed_blocks for m in members
+            )
     return dict(
         category=cat,
         **g,
@@ -262,6 +311,33 @@ def opening(d):
             ", ".join(map(str, d["missing_volumes"])) or "none observed",
         ),
     ]
+    if d.get("encoded_directory_packed_bytes"):
+        physical.extend(
+            [
+                ("Compressed metadata starts at byte", d["encoded_directory_at"]),
+                ("Compressed metadata bytes", d["encoded_directory_packed_bytes"]),
+            ]
+        )
+    if d.get("listed_blocks"):
+        physical.extend(
+            [
+                ("Listed compression blocks", d["listed_blocks"]),
+                (
+                    "Blocks with observed member failures",
+                    d["blocks_with_test_failures"],
+                ),
+                ("Listed files in those blocks", d["members_sharing_failed_blocks"]),
+            ]
+        )
+    if d.get("lfs_object_sha256"):
+        physical.append(("Referenced LFS object bytes", d["lfs_object_bytes"]))
+    if d.get("directory_displacement"):
+        physical.extend(
+            [
+                ("CRC-matching directory at byte", d["matched_tail_offset"]),
+                ("Displacement (bytes)", d["directory_displacement"]),
+            ]
+        )
     return (
         d["category"]
         + "\n"
@@ -359,10 +435,18 @@ def verdict(node):
         return f"{full:,} member(s) decoded completely. See the outcome table for any damaged or unresolved members."
     stage = node.get("recovery_stage", "diagnosis only")
     prefix = f"No complete member recovered ({stage}). "
+    objects = [item for item in p if item["kind"] == "embedded object"]
+    if objects:
+        prefix += f"{len(objects):,} unnamed embedded object(s) yielded {sum(x['bytes'] for x in objects):,} candidate bytes, possibly overlapping. "
     if "source_error" in node:
         return (
             prefix
             + "A source read or stability check failed. An independent image or copy is needed to assess the unread regions."
+        )
+    if d.get("lfs_object_sha256"):
+        return (
+            prefix
+            + "The supplied bytes are a Git LFS pointer. The archive payload is external. Fetch the referenced object from the originating repository and compare its length and SHA-256."
         )
     if d.get("physical_bytes") == 0:
         return (
@@ -378,6 +462,11 @@ def verdict(node):
         return (
             prefix
             + "This is an incomplete multipart set. Matching volumes or parity offer the best prospect; isolated intact blocks may still help."
+        )
+    if d.get("directory_displacement"):
+        return (
+            prefix
+            + f"The recorded end-directory CRC matches at byte {d['matched_tail_offset']:,}, displaced by {d['directory_displacement']:+,} bytes. An interior insertion/deletion or mixed archive revisions can explain this. The edit location is unknown; a trusted range donor or parity can restore missing bytes."
         )
     if d.get("shortfall"):
         if d.get("payload_region_declared") and d.get("payload_region_present") == 0:

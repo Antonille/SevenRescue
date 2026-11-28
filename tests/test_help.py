@@ -28,7 +28,8 @@ class HelpTests(unittest.TestCase):
         win = help_view.show_help(root)
         self.assertIs(help_view.show_help(root), win)
         tabs = next(w for w in win.winfo_children() if isinstance(w, ttk.Notebook))
-        self.assertEqual(len(tabs.tabs()), 4)
+        self.assertEqual(len(tabs.tabs()), 5)
+        self.assertIn("Embedded files", [tabs.tab(t, "text") for t in tabs.tabs()])
         if help_view.os.name == "nt":
             with patch.object(help_view.os, "startfile") as viewer:
                 help_view.open_guide(win)

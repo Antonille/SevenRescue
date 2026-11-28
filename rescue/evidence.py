@@ -131,6 +131,8 @@ class Patch:
     length: int
     risk: str
     aggressive: bool = True
+    # Only set for a separate salvage container with a confirmed displaced directory.
+    insert_zeros: tuple[int, int] | None = None
 
 
 def single_bit(data, expected):
@@ -173,6 +175,53 @@ def tail_candidates(src):
             )
         )
     return plans
+
+
+def displaced_directory(src, pos, offset, length, crc):
+    """Locate a CRC-matching tail only if the original pointer no longer validates."""
+    expected = pos + 32 + offset
+    tail = src.size - length
+    if not (0 < length <= MIB and tail >= pos + 32 and expected != tail):
+        return None
+    if expected + length <= src.size and zlib.crc32(src.read(expected, length)) == crc:
+        return None
+    data = src.read(tail, length)
+    if data[:1] in (b"\x01", b"\x17") and zlib.crc32(data) == crc:
+        return tail
+    return None
+
+
+def metadata_extent(src, start, offset, length, crc):
+    """Read leading PackInfo in a CRC-valid encoded-header descriptor, if supported."""
+    if not (0 < length <= MIB and start + offset + length <= src.size):
+        return None
+    data = src.read(start + offset, length)
+    if not data.startswith(b"\x17\x06") or zlib.crc32(data) != crc:
+        return None
+    it = iter(data[2:])
+
+    def uint():
+        """Decode one 7z variable-length integer, least significant extra byte first."""
+        head = next(it)
+        value = 0
+        for i in range(8):
+            mask = 0x80 >> i
+            if not head & mask:
+                return value + ((head & (mask - 1)) << (8 * i))
+            value += next(it) << (8 * i)
+        return value
+
+    try:
+        pos, count = uint(), uint()
+        if not 0 < count <= 64 or next(it) != 9:
+            return None
+        sizes = [uint() for _ in range(count)]
+    except StopIteration:
+        return None
+    size = sum(sizes)
+    if size and pos + size <= offset:
+        return start + pos, size
+    return None
 
 
 def inspect_header(src):
@@ -246,9 +295,42 @@ def inspect_header(src):
         notes.append(
             f"Start-header CRC passes. Declared archive end at byte {end:,}, available length {src.size:,}."
         )
+        displaced = displaced_directory(src, pos, offset, size, expected)
+        if displaced is not None:
+            fields = struct.pack("<QQI", displaced - pos - 32, size, expected)
+            patches.append(
+                Patch(
+                    "Point to displaced CRC-matching end directory",
+                    [(pos + 8, struct.pack("<I", zlib.crc32(fields)) + fields)],
+                    src.size,
+                    "Changes the directory pointer only. This can expose names; packed stream offsets and compressed metadata may still be wrong.",
+                )
+            )
+            gap = pos + 32 + offset - displaced
+            if 0 < gap <= 8 * MIB and src.read(displaced, 1) == b"\x01":
+                # A native reader may reject a relocated plain directory when its
+                # packed stream sizes would overlap it. Keep those original extents
+                # in a separate candidate, without claiming to locate the actual loss.
+                patches.append(
+                    Patch(
+                        "Align surviving plain directory with synthetic padding",
+                        [],
+                        src.size + gap,
+                        f"Inserts {gap:,} invented zero bytes immediately before the matching directory. Names may be recoverable, but the actual loss could be anywhere in the payload. Treat affected content as suspect.",
+                        insert_zeros=(displaced, gap),
+                    )
+                )
+            notes.append(
+                f"End-directory checksum matches at byte {displaced:,} instead of its original location. Interior loss, insertion or mismatched revisions are possible."
+            )
         if end > src.size:
             notes.append(
-                f"{end - src.size:,} bytes short of the declared end. An incomplete copy, missing final volume or truncation is likely."
+                f"{end - src.size:,} bytes short of the declared end. "
+                + (
+                    "The matching tail directory survives."
+                    if displaced is not None
+                    else "An incomplete copy, missing final volume or truncation is likely."
+                )
             )
         elif size > CRC_LIMIT:
             notes.append(
@@ -353,8 +435,16 @@ def inspect_header(src):
 def write_candidate(src, patch, dest):
     """Copy the selected extent and apply edits only to a fresh destination."""
     with dest.open("xb") as stream:
-        for c in progress.advance_source(src.chunks(length=patch.length)):
-            stream.write(c)
+        if patch.insert_zeros:
+            at, count = patch.insert_zeros
+            for chunk in progress.advance_source(src.chunks(length=at)):
+                stream.write(chunk)
+            stream.seek(count, 1)
+            for chunk in progress.advance_source(src.chunks(at)):
+                stream.write(chunk)
+        else:
+            for c in progress.advance_source(src.chunks(length=patch.length)):
+                stream.write(c)
         for offset, value in patch.edits:
             stream.seek(offset)
             stream.write(value)

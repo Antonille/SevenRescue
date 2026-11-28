@@ -1,10 +1,10 @@
 # Validation record
 
-**SevenRescue 1.3.0 • 27 November 2026**
+**SevenRescue 1.4.0 • 27 November 2026**
 
 Test environment: Linux x86-64, CPython **3.14.10**, native upstream **7-Zip 26.04 (x64)** (`7zz`), **par2cmdline 0.8.1**, and Tk 9.0 with a virtual display. The fixtures were generated with real encoders and then modified at known offsets. A passing test for a negative case means that the tool reported or contained the failure as expected.
 
-**62 tests passed, with no skips.** The test suite is included under `tests/`. It invokes the real decoder. The GUI test opens the Tk form, activates its diagnosis button, lets the background worker complete a simulation, and checks the rendered result. The CLI smoke test runs the public script in a separate interpreter.
+**72 tests passed, with no skips.** The test suite is included under `tests/`. It invokes the real decoder. The GUI test opens the Tk form, activates its diagnosis button, lets the background worker complete a simulation, and checks the rendered result. The CLI smoke test runs the public script in a separate interpreter.
 
 | Coverage | What the assertions establish |
 |---|---|
@@ -31,9 +31,9 @@ Controlled clocks exercise the exact 60- and 300-second boundaries, first estima
 
 ### Release documentation and privacy checks
 
-The two help tests cover the bundled guide, the installer copy list, a single reusable help window, the four help topics and the PDF viewer dispatch. Both screenshots show the actual Tk application on a virtual display with a generated two-member archive. The guide was rendered for visual review and its internal page destinations and upstream links were inspected.
+The two help tests cover the bundled guide, the installer copy list, a single reusable help window, the five help topics and the PDF viewer dispatch. Both screenshots show the actual Tk application on a virtual display with a generated two-member archive. The guide was rendered for visual review and its internal page destinations and upstream links were inspected.
 
-Across the recovery package modules, version 1.2 had 20 explanatory comment lines in 3,807 nonblank source lines. This release has 71 explanatory comment lines across the modules, excluding license headers. Every production function, method and class has a docstring. The baseline is the project's previous release.
+Across the recovery package modules, version 1.2 had 20 explanatory comment lines in 3,807 nonblank source lines. Version 1.3 had 71 explanatory comment lines across the modules, excluding license headers. Every production function, method and class has a docstring. The baseline is the project's previous release.
 
 Public deliverables are restricted to project source, synthetic tests, documentation, the installer, screenshots and license text. Local test archives, diagnostic logs, workspace paths and account details are excluded. The application can still record user filenames, paths or recovered text in reports generated on a user's machine.
 
@@ -46,6 +46,18 @@ py -3.14 -m unittest discover -s tests -v
 ```
 
 The suite discovers `7z` or `7zz` and optionally `par2`. You can set `$env:SEVENRESCUE_7Z` and `$env:SEVENRESCUE_PAR2` to full executable paths. A desktop display is needed for the GUI test. Review the final lines for skipped optional tests.
+
+## Evidence added in 1.4.0
+
+| Test fixture | Observed outcome |
+|---|---|
+| Classic LZMA archive stripped of its directory | Interactive raw decoding reproduced the input stream. Embedded gzip and bzip2 objects matched their original bytes and decoded-stream offsets. Batch mode skipped the experimental decoder. |
+| Plain directory shifted three bytes earlier | The stored directory CRC identified the displacement. A salvage candidate exposed the original filename. No member was reported CRC verified. A duplicated valid directory appended to a healthy archive stayed classified as a trailer. |
+| Six known bytes missing in the middle | A six-byte donor range restored the exact original archive with SHA-256 confirmation. Unapproved, incorrect and out-of-bounds substitutions failed closed. |
+| XZ envelope inside surrounding junk | The recovered envelope matched byte-for-byte, including its reported offset. Recursive decoding reproduced the original unnamed payload. |
+| Good PNG beside a bad-CRC duplicate | Only the CRC-checked envelope was saved. A truncated PNG was excluded. The orphan image did not inflate the original-file count. |
+| Additional structural evidence | Two independently packed blocks and compressed-directory bounds were detected. A standard Git LFS pointer reported its external hash and size. A noncanonical prefix was rejected. |
+| PAR2 file with one corrupted packet and valid redundancy | The packet checksum failure appeared in the report. The remaining packets restored the exact original archive. |
 
 ## Windows-specific acceptance
 

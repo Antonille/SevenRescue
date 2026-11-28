@@ -72,6 +72,7 @@ def launch(defaults):
         ("recover_fragments", "Export fragments"),
         ("non_interactive", "Non-interactive"),
         ("yes", "Approve batch recovery"),
+        ("carve_embedded", "Carve embedded files"),
     ]:
         v = tk.BooleanVar(value=getattr(defaults, key))
         values[key] = v

@@ -2,7 +2,7 @@
 
 SevenRescue helps you answer three questions about a damaged 7z archive. Which files did it contain? Which bytes can still be read? How much confidence can you place in the recovered files? It diagnoses the supplied archive, rehearses recovery on request, and writes recovered files or candidate archives into a new folder.
 
-**First attempt:** select **Simulate** in the GUI. It tries eligible recovery steps in temporary storage and shows the likely results before you commit disk space to permanent output. Press **F1** for offline help at any time from the main window.
+**SevenRescue 1.4.0.** For a first attempt, select **Simulate** in the GUI. It tries eligible recovery steps in temporary storage and shows the likely results before you commit disk space to permanent output. Press **F1** for offline help at any time from the main window.
 
 [Detailed PDF user guide](docs/SevenRescue-User-Guide.pdf) · [Command reference](docs/reference.md) · [Corruption field guide](RESEARCH.md) · [Test record](VALIDATION.md)
 
@@ -38,10 +38,13 @@ Choose a new report filename. By default a live run creates a new folder beside 
 | Missing split volumes | Identifies gaps between numbered parts. Some streams outside a gap may survive. An absent final volume may leave no conclusive numbering evidence. |
 | Independent donor or PAR2 data | Checks a donor against a supplied SHA-256 or uses optional par2cmdline with a supported single-target parity set. Reconstruction requires sufficient external data. |
 | Lost directory or partial streams | Exports a surviving inventory, decoded prefixes and indexed text/code-like matches. Raw volume offsets remain available when the original name is unknown. Random bytes may resemble text. |
+| Embedded files without a directory | Use **Carve embedded files** or `--carve-embedded` to save candidate archives and PNG objects with source offsets. Nested tests can recover an unnamed stream such as XZ. |
+| Displaced directory or missing range | Tries a separate candidate when the surviving directory matches its recorded checksum. An explicitly aligned donor range can restore missing bytes if the whole result matches a trusted SHA-256. |
+| Apparent archive contains a Git LFS pointer | Reports the expected SHA-256 and length so you can obtain the actual archive from its repository. |
 | Nested archives | Checks eligible children within byte, member and depth budgets. Use `--norecurse` to inspect only the outer layer. |
 | Possible storage fault | Reports source read errors, changed segments on a repeat read, and optional Windows volume status or storage events. NAS storage health requires evidence from the storage host. |
 
-A known password can unlock encrypted content. SevenRescue cannot recover a lost encryption password. Its interactive neighboring-frame experiment applies to LZMA2 compression properties. Experimental bytes require independent verification. A directory listing can survive after its files have been lost.
+A known password can unlock encrypted content. SevenRescue cannot recover a lost encryption password. Its interactive decoder trials cover classic LZMA1 defaults and neighboring LZMA2 frame properties. Experimental bytes require independent verification. A directory listing can survive after its files have been lost.
 
 ## Screenshots
 

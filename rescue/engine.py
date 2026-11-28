@@ -9,7 +9,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
-from . import accounting, decoder_hook, progress
+from . import accounting, decoder_hook, embedded, progress
 from .checks import disk_check, read_segments
 from .evidence import (
     MAGIC,
@@ -204,7 +204,23 @@ class Run:
     def change(self, node, src, folder, patch=None, gap=False, donor=None):
         """Build a separate candidate and decide whether its tests support further recovery."""
         cfg = self.c
-        if donor:
+        splice = cfg.donor_range if donor else None
+        if splice:
+            at, remove, offset, count = splice
+            if (
+                src.split
+                or at + remove > src.size
+                or offset + count > donor.stat().st_size
+            ):
+                node["actions"].append(
+                    "Range donor excluded: requires a single source and in-bounds byte ranges."
+                )
+                return None
+            size = src.size - remove + count
+            label = "Rebuild from a donor byte range"
+            risk = f"Replace [{at}, {at + remove}) with donor [{offset}, {offset + count}). A wrong alignment changes content. Only an exact trusted whole-archive hash will be retained."
+            aggressive = True
+        elif donor:
             label = "Restore supplied hash-matched donor"
             risk = "Requires a trusted original SHA-256."
             size = donor.stat().st_size
@@ -241,7 +257,28 @@ class Run:
             return None
         trial = folder / "candidate.tmp"
         dest = folder / "archive-candidate.7z"
-        if donor:
+        if splice:
+            with (
+                donor.open("rb") as part,
+                trial.open("xb") as out,
+                progress.operation("Assemble range donor", size, "copy"),
+            ):
+                part.seek(offset)
+                from itertools import chain
+
+                chunks = chain(
+                    src.chunks(0, at), read_prefix(part, count), src.chunks(at + remove)
+                )
+                for block in progress.advance_source(chunks):
+                    out.write(block)
+            src.check()
+            if sha(trial) != cfg.sha256:
+                trial.unlink()
+                node["actions"].append(
+                    "Range donor rejected: assembled bytes differ from the trusted SHA-256."
+                )
+                return None
+        elif donor:
             with donor.open("rb") as a, trial.open("xb") as b:
                 progress.step(
                     "Copy recovery data", size, "copy", progress.copy_stream, a, b
@@ -482,7 +519,9 @@ class Run:
             )
         if not depth and cfg.donor:
             plans.append(
-                "Check the supplied donor against the trusted hash, then offer a complete copy."
+                "Try the supplied byte range on a private copy and require the trusted whole-archive SHA-256."
+                if cfg.donor_range
+                else "Check the supplied donor against the trusted hash, then offer a complete copy."
             )
         if not depth and cfg.par2:
             plans.append(
@@ -638,7 +677,12 @@ class Run:
                             return
                         patches = []
                         donor = None
-        if donor and (src.missing or digest != cfg.sha256):
+        if donor and cfg.donor_range and digest != cfg.sha256:
+            if donor.is_file():
+                options.append(dict(donor=donor))
+            else:
+                self.add(node, "Cannot read the supplied donor range file.")
+        elif donor and (src.missing or digest != cfg.sha256):
             try:
                 donor_hash = sha(donor)
             except progress.Skip as exc:
@@ -732,6 +776,7 @@ class Run:
                 node["actions"].append("Remaining member extraction skipped.")
         if (
             cfg.recover_fragments
+            or cfg.carve_embedded
             or not ls.listed
             or (not cfg.batch and d["category"] != "Initial analysis shows no errors")
             or any(
@@ -749,6 +794,15 @@ class Run:
                 children.append(
                     (raw, "unnamed decoded stream [unverified parent bytes]")
                 )
+        if cfg.carve_embedded or (
+            not cfg.batch
+            and not ls.passed
+            and self.ask(
+                "Search suspect bytes for embedded archives and CRC-checked PNG objects? Original names are unknown. Scan up to 8 MiB per layer.",
+                False,
+            )
+        ):
+            self.carve_objects(src, node, folder, packed, children, ls)
         src.check()
         if not cfg.norecurse:
             if trailer is not None:
@@ -869,7 +923,7 @@ class Run:
                             and not re.fullmatch(r"\.\d{3,6}", path.suffix)
                             else []
                         ),
-                        member=name,
+                        member=None if ls.anonymous_stream else name,
                     ),
                     sink=out,
                     work=size,
@@ -947,6 +1001,103 @@ class Run:
             first = min(group.iterdir(), key=lambda p: int(p.suffix[1:]))
             children.append((first, key + first.suffix))
         return children
+
+    def carve_objects(self, src, node, folder, packed, children, listing):
+        """Carve bounded copies with explicit coordinate systems; never invent member names."""
+        left = min(self.c.scan_bytes, 8 * MIB)
+        sources = [
+            (self.root / p["file"], 0, p["bytes"], p["file"], "decoded trial")
+            for p in node["products"]
+            if p["kind"] == "raw fragment"
+        ]
+        sources.extend(
+            (self.root / m["file"], 0, m["bytes"], m["file"], "decoded member")
+            for m in node["members"]
+            if m.get("file") and m["condition"] in ("partial", "suspect")
+        )
+        for i, path in src.parts.items():
+            start = packed if i == 1 and packed else 0
+            size = max(0, src.sizes[i] - start)
+            if start and not src.split:
+                declared = node["diagnosis"].get("payload_region_declared")
+                if declared is not None:
+                    size = min(size, declared)
+            sources.append((path, start, size, path.name, "physical volume"))
+        seen = 0
+        for path, start, length, origin, coordinates in sources:
+            count = min(length, left)
+            if not count or not self.remaining or seen >= 128:
+                continue
+            try:
+                with (
+                    progress.operation("Scan embedded objects", count, "carve"),
+                    path.open("rb") as f,
+                ):
+                    f.seek(start)
+                    data = f.read(count)
+                    left -= len(data)
+                    spans, note = embedded.spans(self.c, data, folder)
+            except progress.Skip as exc:
+                if not progress.local_skip(exc):
+                    raise
+                node["actions"].append("Embedded-object scan skipped.")
+                continue
+            if note:
+                node["actions"].append("Embedded parser: " + note)
+            # Avoid handing an already listed archive back to recursion as its own child.
+            spans = [
+                span
+                for span in spans
+                if not (
+                    listing.listed
+                    and coordinates == "physical volume"
+                    and start + span[0] == 0
+                    and span[1] == src.size
+                    and listing.typ in embedded.TYPES
+                )
+            ]
+            if spans:
+                amount = sum(s[1] for s in spans)
+                message = f"{len(spans)} embedded candidate(s) in {origin!r}, {amount:,} bytes before limits, format(s) {', '.join(sorted({s[2] for s in spans}))}. Boundaries are provisional; original filenames are unknown."
+                self.show(message)
+                if not self.consent(
+                    message + " Save candidates within the remaining budget?"
+                ):
+                    node["actions"].append(
+                        "Embedded products declined for " + repr(origin)
+                    )
+                    continue
+            for off, size, ext, condition in spans:
+                if seen >= 128:
+                    break
+                if size > self.remaining:
+                    continue
+                seen += 1
+                dest = folder / f"embedded-{seen:03d}-at-{start + off:08x}.{ext}"
+                with dest.open("xb") as out:
+                    out.write(memoryview(data)[off : off + size])
+                self.remaining -= size
+                node["products"].append(
+                    dict(
+                        kind="embedded object",
+                        file=self.rel(dest),
+                        bytes=size,
+                        origin=origin,
+                        coordinate=coordinates,
+                        offset=start + off,
+                        condition=condition,
+                    )
+                )
+                if ext != "png":
+                    children.append(
+                        (
+                            dest,
+                            f"{dest.name} from {origin!r} [{coordinates}, offset {start + off}]",
+                        )
+                    )
+        node["actions"].append(
+            f"Embedded scan: {min(self.c.scan_bytes, 8 * MIB) - left:,} bytes examined, {seen} candidate object(s) saved; objects can overlap other products."
+        )
 
     def carve(self, src, node, folder, packed, experimental):
         """Export selected text matches and bounded raw trials with provenance records."""
@@ -1063,9 +1214,9 @@ class Run:
                 )
                 trials = decoder_hook.candidates(data)
                 if trials:
-                    prompt = f"Try neighboring LZMA2 frame settings for {node['archive']!r}? Up to {len(trials)} trials on the first {len(data):,} packed bytes. Each trial can emit up to {min(8 * MIB, limit, self.remaining):,} unverified bytes. Incorrect properties can produce plausible false content."
+                    prompt = f"Try candidate raw decoders (LZMA1 defaults or neighboring LZMA2 frame settings) for {node['archive']!r}? Up to {len(trials)} trials on the first {len(data):,} packed bytes. Methods: {', '.join(dict.fromkeys(p.name for p, _ in trials))}. Each trial can emit up to {min(8 * MIB, limit, self.remaining):,} unverified bytes. Incorrect properties can produce plausible false content."
                     if self.ask(progress.Critical(prompt), False):
-                        node["recovery_stage"] = "neighbor-frame decoding attempted"
+                        node["recovery_stage"] = "experimental raw decoding attempted"
                         for i, (provider, trial) in enumerate(trials):
                             if not self.remaining:
                                 break
@@ -1095,7 +1246,7 @@ class Run:
                                 continue
                             self.remaining -= n
                             node["actions"].append(
-                                f"Frame trial at archive byte {packed + trial.start:,}: {why}, {n:,} bytes."
+                                f"{provider.name} trial at archive byte {packed + trial.start:,}: {why}, {n:,} bytes."
                             )
                             if n:
                                 item = dict(
@@ -1128,10 +1279,10 @@ class Run:
                             else:
                                 dest.unlink()
                     else:
-                        node["actions"].append("Neighbor-frame decoder declined.")
+                        node["actions"].append("Experimental raw decoder declined.")
                 else:
                     node["actions"].append(
-                        "No usable neighboring LZMA2 restart evidence in scan window."
+                        "No supported LZMA1 prefix or LZMA2 restart evidence in scan window."
                     )
         if selected:
             with (folder / "fragment-index.json").open("x", encoding="utf-8") as f:
